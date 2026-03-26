@@ -58,6 +58,7 @@ mod expire_snapshots;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
+mod update_metadata;
 mod update_properties;
 mod update_schema;
 mod update_statistics;
@@ -77,6 +78,7 @@ pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
+pub use crate::transaction::update_metadata::UpdateMetadataAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
@@ -193,6 +195,11 @@ impl Transaction {
     /// Expire snapshots from the table metadata.
     pub fn expire_snapshots(&self) -> ExpireSnapshotsAction {
         ExpireSnapshotsAction::new()
+    }
+
+    /// Create a metadata update action for schema and partition-spec metadata changes.
+    pub fn update_metadata(&self) -> UpdateMetadataAction {
+        UpdateMetadataAction::new()
     }
 
     /// Commit transaction.
