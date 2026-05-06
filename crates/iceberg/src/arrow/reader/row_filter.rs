@@ -60,20 +60,21 @@ impl ArrowReader {
         columns.sort_unstable();
         let (column_indices, field_ids): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
 
+        // Predicates are bound to the table schema, so convert the filter columns to it, as the
+        // reader does for its output (e.g. `int` read as `long`).
+        let filter_schema = filter_schema(snapshot_schema, &field_ids)?;
+
         // The converter that converts `BoundPredicates` to `ArrowPredicates`
         let mut converter = PredicateConverter {
-            parquet_schema,
             column_map: field_id_map,
             column_indices: &column_indices,
+            filter_schema: &filter_schema,
         };
 
         // After collecting required leaf column indices used in the predicate,
         // creates the projection mask for the Arrow predicates.
         let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
         let mut predicate_func = visit(&mut converter, predicates)?;
-        // Predicates are bound to the table schema, so convert the filter columns to it, as the
-        // reader does for its output (e.g. `int` read as `long`).
-        let filter_schema = filter_schema(snapshot_schema, &field_ids)?;
         let root_ids: Vec<i32> = filter_schema
             .as_struct()
             .fields()
@@ -246,7 +247,7 @@ impl ArrowReader {
 /// batch's column order). Only these fields are converted, so the transformer's per-file setup
 /// does not grow with the table's width. Fails for a leaf that is not in `snapshot_schema`,
 /// because skipping it would shift the columns the predicate reads.
-fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
+pub(super) fn filter_schema(snapshot_schema: &Schema, leaf_ids: &[i32]) -> Result<Schema> {
     let mut roots: Vec<NestedFieldRef> = Vec::with_capacity(leaf_ids.len());
     for &id in leaf_ids {
         let accessor = snapshot_schema
@@ -276,11 +277,11 @@ mod tests {
     use arrow_array::types::Int64Type;
     use arrow_array::{
         ArrayRef, Date32Array, Decimal128Array, Float32Array, Int32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        LargeStringArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
     use parquet::basic::Compression;
     use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
@@ -614,6 +615,188 @@ mod tests {
             ]))),
         )
         .await;
+    }
+
+    /// Predicate filters that reference a nested-leaf column used to be
+    /// rejected wholesale by `PredicateConverter::bound_reference` because the
+    /// parquet column root for a nested leaf is the surrounding group. The
+    /// downstream filter pipeline (`ProjectionMask::leaves` -> `ArrowPredicateFn`
+    /// -> `RowFilter`) handles nested struct leaves correctly, so the converter
+    /// should accept them.
+    #[test]
+    fn test_get_row_filter_accepts_predicate_on_nested_leaf() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(
+                        2,
+                        "nested",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(3, "value", Type::Primitive(PrimitiveType::Long))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let message_type = "
+message schema {
+  required int32 id = 1;
+  required group nested = 2 {
+    required int64 value = 3;
+  }
+}
+        ";
+        let parquet_type = parse_message_type(message_type).expect("parse parquet message type");
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
+
+        let predicate = Reference::new("nested.value").equal_to(Datum::long(42));
+        let bound_predicate = predicate.bind(schema.clone(), true).unwrap();
+        let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
+            &parquet_schema,
+            &arrow_schema,
+            &bound_predicate,
+            false,
+        )
+        .expect("build field id map");
+
+        ArrowReader::get_row_filter(
+            &bound_predicate,
+            &parquet_schema,
+            &iceberg_field_ids,
+            &field_id_map,
+            &schema,
+        )
+        .expect("get_row_filter should accept a predicate on a nested struct leaf");
+    }
+
+    /// End-to-end check that a predicate on a nested-leaf column actually
+    /// filters rows through the full Arrow reader pipeline, also after the
+    /// struct and its leaf were renamed in the table schema.
+    #[tokio::test]
+    async fn test_perform_read_with_nested_leaf_predicate() {
+        use arrow_array::{Int32Array, Int64Array};
+        use arrow_schema::Fields;
+
+        let value_arrow_field = Field::new("value", DataType::Int64, false).with_metadata(
+            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "3".to_string())]),
+        );
+        let nested_struct_fields = Fields::from(vec![value_arrow_field.clone()]);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+            Field::new(
+                "nested",
+                DataType::Struct(nested_struct_fields.clone()),
+                false,
+            )
+            .with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "2".to_string(),
+            )])),
+        ]));
+
+        let id_data = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let value_data = Arc::new(Int64Array::from(vec![10_i64, 20, 30])) as ArrayRef;
+        let nested_data = Arc::new(StructArray::from(vec![(
+            Arc::new(value_arrow_field),
+            value_data,
+        )])) as ArrayRef;
+        let to_write =
+            RecordBatch::try_new(arrow_schema.clone(), vec![id_data, nested_data]).unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path().to_str().unwrap().to_string();
+        let file_io = FileIO::new_with_fs();
+
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let file = File::create(format!("{table_location}/1.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, to_write.schema(), Some(props)).unwrap();
+        writer.write(&to_write).expect("Writing batch");
+        writer.close().unwrap();
+
+        for (struct_name, leaf_name) in [("nested", "value"), ("renamed", "renamed_value")] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                        NestedField::required(
+                            2,
+                            struct_name,
+                            Type::Struct(StructType::new(vec![
+                                NestedField::required(
+                                    3,
+                                    leaf_name,
+                                    Type::Primitive(PrimitiveType::Long),
+                                )
+                                .into(),
+                            ])),
+                        )
+                        .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+
+            let predicate =
+                Reference::new(format!("{struct_name}.{leaf_name}")).equal_to(Datum::long(20));
+            let tasks = Box::pin(futures::stream::iter(
+                vec![Ok(FileScanTask::builder()
+                    .with_file_size_in_bytes(
+                        std::fs::metadata(format!("{table_location}/1.parquet"))
+                            .unwrap()
+                            .len(),
+                    )
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(format!("{table_location}/1.parquet"))
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![1, 2])
+                    .with_predicate(Some(predicate.bind(schema.clone(), true).unwrap()))
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap())]
+                .into_iter(),
+            )) as FileScanTaskStream;
+
+            let reader = ArrowReaderBuilder::new(file_io.clone(), Runtime::current()).build();
+            let result = reader
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap();
+
+            let total_rows: usize = result.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(
+                total_rows, 1,
+                "predicate on nested leaf {struct_name}.{leaf_name} should leave exactly one row"
+            );
+
+            let id_column = result[0].column_by_name("id").expect("id column present");
+            let id_values = id_column
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("id is int32");
+            assert_eq!(
+                id_values.values(),
+                &[2_i32],
+                "expected the row with value=20"
+            );
+        }
     }
 
     /// Verifies that file splits respect byte ranges and only read specific row groups.

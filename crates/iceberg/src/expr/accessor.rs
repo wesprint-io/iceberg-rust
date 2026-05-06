@@ -56,6 +56,17 @@ impl StructAccessor {
         &self.r#type
     }
 
+    /// The position at each level, from the top-level field down to the primitive.
+    pub(crate) fn positions(&self) -> Vec<usize> {
+        let mut positions = vec![self.position];
+        let mut inner = self.inner.as_deref();
+        while let Some(accessor) = inner {
+            positions.push(accessor.position);
+            inner = accessor.inner.as_deref();
+        }
+        positions
+    }
+
     pub(crate) fn get<'a>(&'a self, container: &'a Struct) -> Result<Option<Datum>> {
         match &self.inner {
             None => match &container[self.position] {
