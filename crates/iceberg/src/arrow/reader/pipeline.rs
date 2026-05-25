@@ -646,13 +646,21 @@ impl FileScanTaskReader {
                     record_batch_stream_builder.metadata().num_row_groups(),
                 );
 
-                selected_row_group_indices = Some(ArrowReader::get_selected_row_group_indices(
+                let stats_filtered = ArrowReader::get_selected_row_group_indices(
                     &predicate,
                     record_batch_stream_builder.metadata(),
                     &field_id_map,
                     task.schema(),
                     candidates.as_ref(),
-                )?);
+                )?;
+                tracing::debug!(
+                    target: "iceberg::reader::prune",
+                    "stats pruning: kept {kept} of {total} row groups (file: {file})",
+                    kept = stats_filtered.len(),
+                    total = candidates.len(),
+                    file = task.data_file_path(),
+                );
+                selected_row_group_indices = Some(stats_filtered);
             }
 
             if self.bloom_filter_enabled {
@@ -683,6 +691,14 @@ impl FileScanTaskReader {
                     .await?;
                 record_batch_stream_builder = builder;
                 let bloom_filtered = bloom_filtered?;
+                tracing::debug!(
+                    target: "iceberg::reader::prune",
+                    "bloom pruning: kept {kept} of {before} candidate row groups ({total} total in file: {file})",
+                    kept = bloom_filtered.len(),
+                    before = candidates.len(),
+                    total = record_batch_stream_builder.metadata().num_row_groups(),
+                    file = task.data_file_path(),
+                );
 
                 if bloom_filtered.len() < candidates.len() {
                     selected_row_group_indices = Some(bloom_filtered);

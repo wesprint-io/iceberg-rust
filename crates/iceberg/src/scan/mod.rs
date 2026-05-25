@@ -675,6 +675,11 @@ impl TableScan {
             // skip any data file whose partition data indicates that it can't contain
             // any data that matches this scan's filter
             if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
+                tracing::debug!(
+                    target: "iceberg::scan::prune",
+                    "dropped by partition predicate (file: {file})",
+                    file = manifest_entry_context.manifest_entry.file_path(),
+                );
                 return Ok(());
             }
 
@@ -684,6 +689,11 @@ impl TableScan {
                 manifest_entry_context.manifest_entry.data_file(),
                 false,
             )? {
+                tracing::debug!(
+                    target: "iceberg::scan::prune",
+                    "dropped by file-stats predicate (file: {file})",
+                    file = manifest_entry_context.manifest_entry.file_path(),
+                );
                 return Ok(());
             }
         }
@@ -691,6 +701,11 @@ impl TableScan {
         // congratulations! the manifest entry has made its way through the
         // entire plan without getting filtered out. Build the planned file before
         // sending so delete-file lookup preserves the original scan timing.
+        tracing::trace!(
+            target: "iceberg::scan::prune",
+            "kept (file: {file})",
+            file = manifest_entry_context.manifest_entry.file_path(),
+        );
         planned_file_tx
             .send(Ok(build_result(manifest_entry_context).await?))
             .await?;
