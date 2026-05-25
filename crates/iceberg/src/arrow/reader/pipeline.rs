@@ -653,7 +653,7 @@ impl FileScanTaskReader {
                     task.schema(),
                     candidates.as_ref(),
                 )?;
-                tracing::debug!(
+                tracing::trace!(
                     target: "iceberg::reader::prune",
                     "stats pruning: kept {kept} of {total} row groups (file: {file})",
                     kept = stats_filtered.len(),

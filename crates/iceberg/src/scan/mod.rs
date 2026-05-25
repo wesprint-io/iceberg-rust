@@ -26,6 +26,7 @@ mod task;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use futures::channel::mpsc::{Sender, channel};
@@ -446,6 +447,46 @@ pub struct TableScan {
     runtime: Runtime,
 }
 
+/// Aggregate counters for one `plan_files` invocation. Each
+/// `process_data_manifest_entry` call bumps the counters for its entry so the
+/// dispatch task can emit a single summary log when the stream finishes,
+/// avoiding the per-file noise of debug-logging each drop.
+#[derive(Debug, Default)]
+struct DataFileScanMetrics {
+    /// Live data files that reached predicate evaluation. The sum of
+    /// `dropped_by_partition_predicate`, `dropped_by_file_stats`, and
+    /// `kept` equals this count.
+    considered: AtomicU64,
+    /// Live data files eliminated by the partition-data predicate
+    /// (`expression_evaluator.eval` against partition values).
+    dropped_by_partition_predicate: AtomicU64,
+    /// Live data files eliminated by file-level metrics (min/max,
+    /// null counts, etc.) via `InclusiveMetricsEvaluator`.
+    dropped_by_file_stats: AtomicU64,
+    /// Files that survived every prune step and were emitted as
+    /// [`FileScanTask`]s.
+    kept: AtomicU64,
+}
+
+impl DataFileScanMetrics {
+    fn log_summary(&self) {
+        let considered = self.considered.load(Ordering::Relaxed);
+        // Skip the log when no work happened: common for scans of empty
+        // tables, scans cancelled early, or unit tests that never push
+        // any manifest entries through.
+        if considered == 0 {
+            return;
+        }
+        tracing::debug!(
+            target: "iceberg::scan::prune",
+            "data-file scan pruning summary: considered={considered} kept={kept} dropped_by_partition={partition} dropped_by_file_stats={stats}",
+            kept = self.kept.load(Ordering::Relaxed),
+            partition = self.dropped_by_partition_predicate.load(Ordering::Relaxed),
+            stats = self.dropped_by_file_stats.load(Ordering::Relaxed),
+        );
+    }
+}
+
 impl TableScan {
     /// Returns a stream of [`FileScanTask`]s.
     pub async fn plan_files(&self) -> Result<FileScanTaskStream> {
@@ -555,12 +596,15 @@ impl TableScan {
         // Process the data file [`ManifestEntry`] stream in parallel
         {
             let rt_inner = rt.clone();
+            // Aggregate pruning counters for the data-file stream, logged once
+            // when the stream finishes instead of one line per data file.
+            let scan_metrics = Arc::new(DataFileScanMetrics::default());
             rt.cpu().spawn(async move {
                 let result = manifest_entry_data_ctx_rx
-                    .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone())))
+                    .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone(), scan_metrics.clone())))
                     .try_for_each_concurrent(
                         concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
+                        |(manifest_entry_context, tx, metrics)| {
                             let rt_inner = rt_inner.clone();
                             async move {
                                 rt_inner
@@ -570,6 +614,7 @@ impl TableScan {
                                             manifest_entry_context,
                                             tx,
                                             build_result,
+                                            metrics,
                                         )
                                         .await
                                     })
@@ -578,6 +623,8 @@ impl TableScan {
                         },
                     )
                     .await;
+
+                scan_metrics.log_summary();
 
                 if let Err(error) = result {
                     let _ = channel_for_data_manifest_entry_error.send(Err(error)).await;
@@ -645,11 +692,14 @@ impl TableScan {
         manifest_entry_context: ManifestEntryContext,
         mut planned_file_tx: Sender<Result<T>>,
         build_result: F,
+        metrics: Arc<DataFileScanMetrics>,
     ) -> Result<()>
     where
         F: Fn(ManifestEntryContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
+        metrics.considered.fetch_add(1, Ordering::Relaxed);
+
         // abort the plan if we encounter a manifest entry for a delete file
         if manifest_entry_context.manifest_entry.content_type() != DataContentType::Data {
             return Err(Error::new(
@@ -675,7 +725,10 @@ impl TableScan {
             // skip any data file whose partition data indicates that it can't contain
             // any data that matches this scan's filter
             if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
-                tracing::debug!(
+                metrics
+                    .dropped_by_partition_predicate
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
                     target: "iceberg::scan::prune",
                     "dropped by partition predicate (file: {file})",
                     file = manifest_entry_context.manifest_entry.file_path(),
@@ -689,7 +742,10 @@ impl TableScan {
                 manifest_entry_context.manifest_entry.data_file(),
                 false,
             )? {
-                tracing::debug!(
+                metrics
+                    .dropped_by_file_stats
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
                     target: "iceberg::scan::prune",
                     "dropped by file-stats predicate (file: {file})",
                     file = manifest_entry_context.manifest_entry.file_path(),
@@ -701,6 +757,7 @@ impl TableScan {
         // congratulations! the manifest entry has made its way through the
         // entire plan without getting filtered out. Build the planned file before
         // sending so delete-file lookup preserves the original scan timing.
+        metrics.kept.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(
             target: "iceberg::scan::prune",
             "kept (file: {file})",
