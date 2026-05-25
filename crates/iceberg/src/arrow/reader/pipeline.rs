@@ -59,7 +59,9 @@ use crate::metadata_columns::{
 };
 use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
-use crate::spec::{Datum, PartitionSpec, Struct};
+use crate::spec::{
+    Datum, NestedFieldRef, PartitionSpec, Schema, SchemaRef, Struct, Type, prune_columns,
+};
 use crate::{Error, ErrorKind};
 
 impl ArrowReader {
@@ -141,6 +143,58 @@ struct FileScanTaskReader {
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     runtime: Runtime,
+}
+
+/// The transformer builds its output from top-level fields, so a projection that selects fields
+/// nested in structs (`TableScan::select(["a.b"])`) is rewritten to the top-level fields holding
+/// them, pruned to the selected subtrees, the way equality deletes read nested fields. The parquet
+/// projection mask already reads just those leaves. Top-level fields keep the order in which the
+/// projection first reaches them.
+fn project_nested_fields(schema: SchemaRef, field_ids: &[i32]) -> Result<(SchemaRef, Vec<i32>)> {
+    let roots = schema.as_struct().fields();
+    let is_nested =
+        |id: i32| !roots.iter().any(|root| root.id == id) && schema.field_by_id(id).is_some();
+    if !field_ids.iter().any(|&id| is_nested(id)) {
+        return Ok((schema, field_ids.to_vec()));
+    }
+
+    let mut projection = Vec::with_capacity(field_ids.len());
+    for &id in field_ids {
+        let root_id = roots
+            .iter()
+            .find(|root| root.id == id || contains_field_id(&root.field_type, id))
+            .map_or(id, |root| root.id);
+        if !projection.contains(&root_id) {
+            projection.push(root_id);
+        }
+    }
+
+    let selected = field_ids
+        .iter()
+        .copied()
+        .filter(|&id| schema.field_by_id(id).is_some());
+    let Type::Struct(pruned) = prune_columns(&schema, selected, true)? else {
+        return Err(Error::new(
+            ErrorKind::Unexpected,
+            "pruning a schema did not return a struct",
+        ));
+    };
+    let pruned = Schema::builder()
+        .with_schema_id(schema.schema_id())
+        .with_fields(pruned.fields().to_vec())
+        .build()?;
+    Ok((Arc::new(pruned), projection))
+}
+
+fn contains_field_id(field_type: &Type, id: i32) -> bool {
+    let has_id =
+        |field: &NestedFieldRef| field.id == id || contains_field_id(&field.field_type, id);
+    match field_type {
+        Type::Struct(struct_type) => struct_type.fields().iter().any(has_id),
+        Type::List(list) => has_id(&list.element_field),
+        Type::Map(map) => has_id(&map.key_field) || has_id(&map.value_field),
+        _ => false,
+    }
 }
 
 // Borrow an existing selection, or enumerate all groups for a whole-file scan.
@@ -360,8 +414,10 @@ impl FileScanTaskReader {
         // RecordBatchTransformer performs any transformations required on the RecordBatches
         // that come back from the file, such as type promotion, default column insertion,
         // column re-ordering, partition constants, and virtual field addition (like _file)
+        let (transformer_schema, transformer_field_ids) =
+            project_nested_fields(task.schema_ref(), task.project_field_ids())?;
         let mut record_batch_transformer_builder =
-            RecordBatchTransformerBuilder::new(task.schema_ref(), task.project_field_ids());
+            RecordBatchTransformerBuilder::new(transformer_schema, &transformer_field_ids);
 
         // Add the _file metadata column if it's in the projected fields
         if task.project_field_ids().contains(&RESERVED_FIELD_ID_FILE) {
@@ -5135,5 +5191,139 @@ mod tests {
                 "a read was left in flight where the scan stopped polling"
             );
         }
+    }
+
+    /// Reads `outer.inner` from a file with `id` and `outer: {inner: {flag, value}, other}`,
+    /// where the table schema renamed `inner.value` to `inner.renamed`.
+    #[tokio::test]
+    async fn test_read_nested_field_projection() {
+        use arrow_array::{BooleanArray, StructArray};
+        use arrow_schema::Fields;
+
+        use crate::spec::StructType;
+
+        let with_id = |field: Field, id: i32| {
+            field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let inner_fields = Fields::from(vec![
+            with_id(Field::new("flag", DataType::Boolean, false), 12),
+            with_id(Field::new("value", DataType::Int64, false), 13),
+        ]);
+        let outer_fields = Fields::from(vec![
+            with_id(
+                Field::new("inner", DataType::Struct(inner_fields.clone()), false),
+                11,
+            ),
+            with_id(Field::new("other", DataType::Int32, false), 14),
+        ]);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            with_id(Field::new("id", DataType::Int32, false), 1),
+            with_id(
+                Field::new("outer", DataType::Struct(outer_fields.clone()), false),
+                10,
+            ),
+        ]));
+        let inner = StructArray::new(
+            inner_fields,
+            vec![
+                Arc::new(BooleanArray::from(vec![true, false])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![7, 8])) as ArrayRef,
+            ],
+            None,
+        );
+        let outer = StructArray::new(
+            outer_fields,
+            vec![
+                Arc::new(inner) as ArrayRef,
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(outer) as ArrayRef,
+        ])
+        .unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!("{}/nested.parquet", tmp_dir.path().to_str().unwrap());
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), arrow_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let schema: SchemaRef = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::required(
+                        10,
+                        "outer",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::required(
+                                11,
+                                "inner",
+                                Type::Struct(StructType::new(vec![
+                                    NestedField::required(
+                                        12,
+                                        "flag",
+                                        Type::Primitive(PrimitiveType::Boolean),
+                                    )
+                                    .into(),
+                                    NestedField::required(
+                                        13,
+                                        "renamed",
+                                        Type::Primitive(PrimitiveType::Long),
+                                    )
+                                    .into(),
+                                ])),
+                            )
+                            .into(),
+                            NestedField::required(14, "other", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = |project_field_ids: Vec<i32>| {
+            FileScanTask::builder()
+                .with_data_file_path(path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_schema(schema.clone())
+                .with_project_field_ids(project_field_ids)
+                .with_case_sensitive(true)
+                .build()
+                .unwrap()
+        };
+
+        let batches = read_tasks(vec![task(vec![11])], 1).await.unwrap();
+        let outer = batches[0].column(0).as_struct();
+        assert_eq!(batches[0].schema().field(0).name(), "outer");
+        assert_eq!(outer.num_columns(), 1);
+        let inner = outer.column_by_name("inner").unwrap().as_struct();
+        assert_eq!(
+            inner.column_by_name("renamed").unwrap().as_ref(),
+            &Int64Array::from(vec![7, 8]) as &dyn Array
+        );
+
+        let batches = read_tasks(vec![task(vec![13, 1])], 1).await.unwrap();
+        let schema = batches[0].schema();
+        let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["outer", "id"]);
+        let inner = batches[0].column(0).as_struct().column(0).as_struct();
+        assert_eq!(inner.num_columns(), 1);
+        assert_eq!(
+            inner.column(0).as_ref(),
+            &Int64Array::from(vec![7, 8]) as &dyn Array
+        );
     }
 }
