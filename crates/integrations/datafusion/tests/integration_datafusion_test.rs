@@ -24,8 +24,10 @@ use std::vec;
 use datafusion::arrow::array::{Array, RecordBatch, StringArray, UInt64Array};
 use datafusion::arrow::compute::{concat_batches, sort_to_indices, take};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use datafusion::physical_plan::displayable;
 use expect_test::{Expect, expect};
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
@@ -37,6 +39,7 @@ use iceberg::{
     Catalog, CatalogBuilder, MemoryCatalog, NamespaceIdent, Result, TableCreation, TableIdent,
 };
 use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::physical_optimizer::NestedFieldProjectionPushdown;
 use tempfile::TempDir;
 
 /// Snapshot-checks the schema and data of `record_batches`, skipping the values of
@@ -999,6 +1002,94 @@ async fn test_insert_into_partitioned() -> Result<()> {
         file_io.exists(&clothing_path).await?,
         "Expected partition directory: {clothing_path}"
     );
+
+    Ok(())
+}
+
+/// With `NestedFieldProjectionPushdown`, a query that reads only nested leaves narrows the scan
+/// to them, and the reader's batches match the narrowed scan schema.
+#[tokio::test]
+async fn test_nested_field_projection_pushdown() -> Result<()> {
+    let iceberg_catalog = get_iceberg_catalog().await;
+    let namespace = NamespaceIdent::new("test_nested_pushdown".to_string());
+    set_test_namespace(&iceberg_catalog, &namespace).await?;
+
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(3, "profile", Type::Struct(get_nested_struct_type())).into(),
+        ])
+        .build()?;
+    let creation = get_table_creation(temp_path(), "nested_table", Some(schema))?;
+    iceberg_catalog.create_table(&namespace, creation).await?;
+
+    let catalog = Arc::new(IcebergCatalogProvider::try_new(Arc::new(iceberg_catalog)).await?);
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(NestedFieldProjectionPushdown))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_catalog("catalog", catalog);
+
+    ctx.sql(
+        r#"
+    INSERT INTO catalog.test_nested_pushdown.nested_table
+    SELECT 1 AS id, named_struct(
+        'address', named_struct('street', 'a', 'city', 'x', 'zip', 1),
+        'contact', named_struct('email', 'e1', 'phone', 'p1')
+    ) AS profile
+    UNION ALL
+    SELECT 2 AS id, named_struct(
+        'address', named_struct('street', 'b', 'city', 'y', 'zip', 2),
+        'contact', named_struct('email', 'e2', 'phone', NULL)
+    ) AS profile
+    "#,
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+
+    let df = ctx
+        .sql(
+            "SELECT profile['address']['city'] AS city, profile['contact']['email'] AS email \
+             FROM catalog.test_nested_pushdown.nested_table",
+        )
+        .await
+        .unwrap();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        plan_text.contains("projection:[profile.address.city,profile.contact.email]"),
+        "scan was not narrowed: {plan_text}"
+    );
+
+    let batches = df.collect().await.unwrap();
+    let mut rows: Vec<(String, String)> = batches
+        .iter()
+        .flat_map(|batch| {
+            let city = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let email = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| (city.value(i).to_string(), email.value(i).to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [
+        ("x".to_string(), "e1".to_string()),
+        ("y".to_string(), "e2".to_string())
+    ]);
 
     Ok(())
 }

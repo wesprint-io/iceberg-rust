@@ -220,6 +220,12 @@ impl FileScanTask {
         &self.project_field_ids
     }
 
+    /// Replaces the field ids this task reads, e.g. to narrow an already planned task to fields
+    /// nested in structs. The data file, predicate and deletes are unchanged.
+    pub fn set_project_field_ids(&mut self, project_field_ids: Vec<i32>) {
+        self.project_field_ids = project_field_ids;
+    }
+
     /// Returns the predicate of this file scan task.
     pub fn predicate(&self) -> Option<&BoundPredicate> {
         self.predicate.as_ref()
