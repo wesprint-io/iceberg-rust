@@ -30,7 +30,7 @@ use datafusion::physical_plan::{DisplayAs, ExecutionPlan, Partitioning, PlanProp
 use datafusion::prelude::Expr;
 use futures::{Stream, TryStreamExt};
 use iceberg::Runtime;
-use iceberg::arrow::ArrowReaderBuilder;
+use iceberg::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
 use iceberg::expr::Predicate;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
@@ -358,7 +358,12 @@ async fn stream_one_file(
     task: FileScanTask,
 ) -> DFResult<impl Stream<Item = DFResult<RecordBatch>> + Send> {
     let runtime = Runtime::try_current().map_err(to_datafusion_error)?;
-    let reader = ArrowReaderBuilder::new(file_io, runtime).build();
+    let options = ArrowReaderOptions::builder()
+        .with_bloom_filter_enabled(true)
+        .build();
+    let reader = ArrowReaderBuilder::new(file_io, runtime)
+        .with_options(options)
+        .build();
     let stream = reader
         .stream_file(task)
         .await
@@ -372,4 +377,86 @@ fn get_column_names(schema: ArrowSchemaRef, projection: Option<&[usize]>) -> Opt
             .map(|p| schema.field(*p).name().clone())
             .collect::<Vec<String>>()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use iceberg::expr::{Bind, Reference};
+    use iceberg::io::FileIO;
+    use iceberg::spec::{DataFileFormat, Datum, NestedField, PrimitiveType, Schema, Type};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::file::properties::WriterProperties;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// The data page is overwritten with garbage, so reading the row group fails. A value inside
+    /// the min/max range but absent from the file reads cleanly only if the bloom filter prunes.
+    #[tokio::test]
+    async fn test_stream_one_file_prunes_with_bloom_filter() {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![
+                Arc::new(Int32Array::from(vec![1, 100])) as ArrayRef,
+            ])
+            .unwrap();
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), arrow_schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+        let (start, length) = writer.flushed_row_groups()[0].column(0).byte_range();
+        let mut bytes = writer.into_inner().unwrap();
+        bytes[start as usize..(start + length) as usize].fill(0xff);
+
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("data.parquet");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let read = async |id: i32| -> DFResult<Vec<RecordBatch>> {
+            let predicate = Reference::new("id")
+                .equal_to(Datum::int(id))
+                .bind(schema.clone(), true)
+                .unwrap();
+            let task = FileScanTask::builder()
+                .with_data_file_path(path.to_str().unwrap().to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_file_size_in_bytes(bytes.len() as u64)
+                .with_start(0)
+                .with_length(0)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_predicate(Some(predicate))
+                .with_case_sensitive(true)
+                .build()
+                .unwrap();
+            stream_one_file(FileIO::new_with_fs(), task)
+                .await?
+                .try_collect()
+                .await
+        };
+
+        let rows: usize = read(50).await.unwrap().iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 0);
+        assert!(read(100).await.is_err());
+    }
 }
