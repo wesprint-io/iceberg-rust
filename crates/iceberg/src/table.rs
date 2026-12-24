@@ -354,6 +354,15 @@ impl Table {
         )
     }
 
+    /// A [`ManifestReader`] that leaves the manifests it reads out of this table's cache.
+    pub(crate) fn uncached_manifest_reader(&self) -> ManifestReader {
+        ManifestReader::new(
+            self.file_io.clone(),
+            self.runtime.clone(),
+            Arc::new(ObjectCache::with_disabled_cache()),
+        )
+    }
+
     /// Create a reader for the table.
     pub fn reader_builder(&self) -> ArrowReaderBuilder {
         ArrowReaderBuilder::new(self.file_io.clone(), self.runtime().clone())

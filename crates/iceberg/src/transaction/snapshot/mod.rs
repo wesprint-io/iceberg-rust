@@ -32,10 +32,7 @@ pub(crate) mod merging;
 pub(crate) mod simple;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
@@ -306,8 +303,9 @@ pub(crate) async fn write_added_manifest<'a>(
 /// Fails if any of `data_files` is already live in the table's current snapshot.
 ///
 /// Must run against each attempt's base, since a concurrent commit may have
-/// added one of these files. Manifest reads go through the table's object
-/// cache, so manifests unchanged by a rebase are not re-read.
+/// added one of these files. Manifests are read one at a time and bypass the
+/// table's object cache: a parsed manifest is many times the size of its file,
+/// so holding all of a large table's at once can exhaust memory.
 pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFile]) -> Result<()> {
     let Some(current_snapshot) = table.metadata().current_snapshot() else {
         return Ok(());
@@ -319,32 +317,19 @@ pub(crate) async fn validate_files_not_live(table: &Table, data_files: &[DataFil
     }
 
     let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
-    let runtime = table.runtime();
-    let manifest_reader = Arc::new(table.manifest_reader());
+    let manifest_reader = table.uncached_manifest_reader();
 
-    let new_files_ref = &new_files;
-    let referenced_files: Vec<String> = manifest_list
-        .entries()
-        .iter()
-        .cloned()
-        .map(|entry| {
-            let manifest_reader = manifest_reader.clone();
-            runtime
-                .io()
-                .spawn(async move { manifest_reader.read(&entry).await })
-        })
-        .collect::<FuturesUnordered<_>>()
-        .try_fold(Vec::new(), |mut acc, manifest| async move {
-            acc.extend(
-                manifest?
-                    .entries()
-                    .iter()
-                    .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
-                    .map(|e| e.file_path().to_string()),
-            );
-            Ok(acc)
-        })
-        .await?;
+    let mut referenced_files = Vec::new();
+    for manifest_file in manifest_list.entries() {
+        let manifest = manifest_reader.read(manifest_file).await?;
+        referenced_files.extend(
+            manifest
+                .entries()
+                .iter()
+                .filter(|e| new_files.contains(e.file_path()) && e.is_alive())
+                .map(|e| e.file_path().to_string()),
+        );
+    }
 
     if !referenced_files.is_empty() {
         return Err(invalid_data!(
@@ -623,11 +608,19 @@ pub(crate) async fn write_snapshot_commit(
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
     use uuid::Uuid;
 
     use super::*;
     use crate::ErrorKind;
+    use crate::io::{
+        FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, MemoryStorage, OutputFile,
+        Storage, StorageConfig, StorageFactory,
+    };
     use crate::spec::{
         DataContentType, DataFileBuilder, Literal, Manifest, NestedField, PartitionSpec,
         PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Transform, Type,
@@ -685,6 +678,114 @@ mod tests {
         validate_files_not_live(&rebased, &[data_file(&table, "test/other.parquet", 1)])
             .await
             .unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct ReadCounts {
+        total: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    /// In-memory storage that counts whole-file reads.
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    struct ReadCountingStorage {
+        #[serde(skip)]
+        inner: MemoryStorage,
+        #[serde(skip)]
+        reads: Arc<ReadCounts>,
+    }
+
+    #[async_trait::async_trait]
+    #[typetag::serde(name = "test_read_counting_storage")]
+    impl Storage for ReadCountingStorage {
+        async fn read(&self, path: &str) -> Result<Bytes> {
+            self.reads.total.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.reads.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.reads.peak.fetch_max(in_flight, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let bytes = self.inner.read(path).await;
+            self.reads.in_flight.fetch_sub(1, Ordering::SeqCst);
+            bytes
+        }
+
+        fn new_input(&self, path: &str) -> Result<InputFile> {
+            Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+        }
+
+        fn new_output(&self, path: &str) -> Result<OutputFile> {
+            self.inner.new_output(path)
+        }
+
+        async fn exists(&self, path: &str) -> Result<bool> {
+            self.inner.exists(path).await
+        }
+
+        async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+            self.inner.metadata(path).await
+        }
+
+        async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+            self.inner.reader(path).await
+        }
+
+        async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+            self.inner.write(path, bs).await
+        }
+
+        async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+            self.inner.writer(path).await
+        }
+
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn delete_prefix(&self, path: &str) -> Result<()> {
+            self.inner.delete_prefix(path).await
+        }
+
+        async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
+            self.inner.delete_stream(paths).await
+        }
+    }
+
+    #[typetag::serde(name = "test_read_counting_storage_factory")]
+    impl StorageFactory for ReadCountingStorage {
+        fn build(&self, _config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_validate_files_not_live_holds_one_manifest_at_a_time() {
+        const MANIFESTS: usize = 3;
+
+        let storage = ReadCountingStorage::default();
+        let minimal = make_v2_minimal_table();
+        let mut table = Table::builder()
+            .metadata(minimal.metadata_ref())
+            .identifier(minimal.identifier().clone())
+            .file_io(FileIOBuilder::new(Arc::new(storage.clone())).build())
+            .runtime(minimal.runtime().clone())
+            .build()
+            .unwrap();
+        for i in 0..MANIFESTS {
+            let file = data_file(&table, &format!("test/{i}.parquet"), 1);
+            table = append_to(&table, vec![file]).await;
+        }
+        let new_file = [data_file(&table, "test/new.parquet", 1)];
+
+        validate_files_not_live(&table, &new_file).await.unwrap();
+        assert_eq!(storage.reads.peak.load(Ordering::SeqCst), 1);
+
+        // A second check reads every manifest again, so the first left none in the table's cache.
+        let before = storage.reads.total.load(Ordering::SeqCst);
+        validate_files_not_live(&table, &new_file).await.unwrap();
+        assert_eq!(
+            storage.reads.total.load(Ordering::SeqCst) - before,
+            MANIFESTS
+        );
     }
 
     #[test]
